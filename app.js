@@ -84,7 +84,7 @@
     if (!p || knownKey(p.key)) return false;
     if (!p.date) p.date = todayStr();
     S.inbox.push({ id: uid(), key: p.key, kind: p.kind, amount: p.amount, fee: p.fee || 0, balance: p.balance, date: p.date, ref: p.ref || '',
-      counterparty: p.counterparty || '', category: p.category || 'Other', account: p.account || 'bank', raw: String(raw || '').slice(0, 600) });
+      counterparty: p.counterparty || '', category: p.category || 'Other', account: p.account || 'bank' });
     return true;
   }
   // Register a parsed SMS straight into the transactions (no confirm step).
@@ -94,8 +94,8 @@
     const transfer = p.kind === 'transfer';
     const type = p.kind === 'income' ? 'income' : 'expense';
     S.tx.push({ id: uid(), type, amount: p.amount, category: transfer ? 'Transfer' : (p.category || 'Other'), date, account: p.account || 'bank',
-      note: p.counterparty || '', key: p.key, transfer: transfer || undefined, auto: true, created: Date.now() });
-    if (p.fee && !transfer) S.tx.push({ id: uid(), type: 'expense', amount: p.fee, category: 'Other', date, account: p.account || 'bank', note: 'Bank fee', auto: true, created: Date.now() });
+      note: p.counterparty || '', key: p.key, transfer: transfer || undefined, pending: true, created: Date.now() });
+    if (p.fee && !transfer) S.tx.push({ id: uid(), type: 'expense', amount: p.fee, category: 'Other', date, account: p.account || 'bank', note: 'Bank fee', feeOf: p.key, pending: true, created: Date.now() });
     setAccBal(p.account || 'bank', p.balance, date);
     return true;
   }
@@ -127,7 +127,7 @@
           <option value="transfer" ${i.kind === 'transfer' ? 'selected' : ''}>Moved between my accounts</option></select>
         <select name="account" aria-label="Account">${accOpts(i.account)}</select>
         <select name="category" aria-label="Category">${catOpts(i.category, i.kind === 'income')}</select>
-        <button>Confirm</button><button type="button" class="chip" data-act="smsSkip" data-id="${i.id}">Ignore</button>
+        <button>Confirm</button><button type="button" class="chip" data-act="smsSkip" data-id="${i.id}">Reject</button>
       </form>`).join('') || '<p class="muted" style="margin:0">Bank and Telebirr SMS are added automatically when you open LifeTrack. You can also paste one below.</p>'}
       <details style="margin-top:12px"><summary class="muted">Paste an SMS</summary>
         <form data-form="smsPaste" style="margin-top:8px">
@@ -767,10 +767,11 @@
       <section class="card">
         <h2>Transactions <span class="muted">${list.length}</span></h2>
         <ul class="list">${list.map(t => `<li>
-          <div class="grow"><div>${t.transfer ? '⇄ Transfer' : esc(t.category)}${t.note ? ` <span class="muted">· ${esc(t.note)}</span>` : ''}</div>
-          <div class="muted">${fmtDate(t.date)}${t.account ? ' · ' + esc(ACCOUNTS[t.account] || t.account) : ''}</div></div>
+          <div class="grow"><div>${t.pending ? (t.transfer ? '⇄ Transfer' : t.type === 'income' ? 'Income' : 'Expense') : t.transfer ? '⇄ Transfer' : esc(t.category)}${t.note && !t.pending ? ` <span class="muted">· ${esc(t.note)}</span>` : ''}</div>
+          <div class="muted">${t.pending ? '<b>From SMS</b> · ' : ''}${fmtDate(t.date)}${t.account ? ' · ' + esc(ACCOUNTS[t.account] || t.account) : ''}</div></div>
           <strong class="${t.transfer ? '' : t.type === 'income' ? 'pos' : 'neg'}">${t.type === 'income' ? '+' : '−'}${money(t.amount)}</strong>
-          <button class="ghost" data-act="delTx" data-id="${t.id}" aria-label="Delete transaction">✕</button>
+          ${t.pending ? `<button class="chip" data-act="txOk" data-id="${t.id}">Confirm</button><button class="chip" data-act="txReject" data-id="${t.id}">Reject</button>`
+            : `<button class="ghost" data-act="delTx" data-id="${t.id}" aria-label="Delete transaction">✕</button>`}
         </li>`).join('') || '<li class="empty">No transactions this month.</li>'}</ul>
       </section>`;
   }
@@ -957,6 +958,7 @@
         const p = LT() && LT().parse(d.sms, '');
         if (!p) return toast('Could not find an amount in that message');
         if (!autoAdd(p, d.sms)) return toast('That message is already added');
+        monthView = (p.date || todayStr()).slice(0, 7);
         return commit('Added from SMS');
       }
       case 'smsOk': {
@@ -1013,10 +1015,12 @@
       case 'delHabit': if (confirm('Delete this habit and its history?')) { S.habits = S.habits.filter(h => h.id !== id); commit('Habit deleted'); } return;
       case 'month': monthView = addMonths(monthView, +b.dataset.n); return render();
       case 'delRec': if (confirm('Stop this repeating item? Past entries stay.')) { S.recurring = S.recurring.filter(r => r.id !== id); commit('Stopped repeating'); } return;
-      case 'smsSkip': { const i = find(S.inbox, id); if (i) { S.dismissed.push(i.key); S.dismissed = S.dismissed.slice(-500); } S.inbox = S.inbox.filter(x => x.id !== id); return commit('Ignored'); }
+      case 'smsSkip': { const i = find(S.inbox, id); if (i) { S.dismissed.push(i.key); S.dismissed = S.dismissed.slice(-500); } S.inbox = S.inbox.filter(x => x.id !== id); return commit('Rejected'); }
       case 'smsCopy': { const url = Sync.endpoint() + '?token=' + smsToken; return (navigator.clipboard ? navigator.clipboard.writeText(url) : Promise.reject()).then(() => toast('Copied'), () => toast('Select the text and copy it by hand')); }
       case 'smsNewToken': if (smsToken && !confirm('Make a new secret code? Your phone forwarder must be updated with it.')) return;
         return Sync.makeToken().then(t => { smsToken = t; render(); toast('New code ready'); }).catch(() => toast('Could not create the code. Did you run supabase/sms.sql?'));
+      case 'txOk': { const t = find(S.tx, id); if (t) { delete t.pending; S.tx.filter(x => x.feeOf && x.feeOf === t.key).forEach(x => delete x.pending); } return commit('Confirmed'); }
+      case 'txReject': { const t = find(S.tx, id); if (t) { if (t.key) { S.dismissed.push(t.key); S.dismissed = S.dismissed.slice(-500); } S.tx = S.tx.filter(x => x.id !== t.id && !(t.key && x.feeOf === t.key)); } return commit('Rejected'); }
       case 'delTx': S.tx = S.tx.filter(t => t.id !== id); return commit('Deleted');
       case 'loanSettle': { const l = find(S.loans || [], id); if (!l) return; const left = loanLeft(l); if (left > 0) { l.payments = l.payments || []; l.payments.push({ id: uid(), amount: left, date: todayStr() }); } l.settled = true; return commit('Settled'); }
       case 'delLoan': if (confirm('Delete this entry and its repayments?')) { S.loans = (S.loans || []).filter(l => l.id !== id); commit('Entry deleted'); } return;
