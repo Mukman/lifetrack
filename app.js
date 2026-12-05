@@ -87,13 +87,25 @@
       counterparty: p.counterparty || '', category: p.category || 'Other', account: p.account || 'bank', raw: String(raw || '').slice(0, 600) });
     return true;
   }
+  // Register a parsed SMS straight into the transactions (no confirm step).
+  function autoAdd(p, raw) {
+    if (!p || knownKey(p.key)) return false;
+    const date = p.date || todayStr();
+    const transfer = p.kind === 'transfer';
+    const type = p.kind === 'income' ? 'income' : 'expense';
+    S.tx.push({ id: uid(), type, amount: p.amount, category: transfer ? 'Transfer' : (p.category || 'Other'), date, account: p.account || 'bank',
+      note: p.counterparty || '', key: p.key, transfer: transfer || undefined, auto: true, created: Date.now() });
+    if (p.fee && !transfer) S.tx.push({ id: uid(), type: 'expense', amount: p.fee, category: 'Other', date, account: p.account || 'bank', note: 'Bank fee', auto: true, created: Date.now() });
+    setAccBal(p.account || 'bank', p.balance, date);
+    return true;
+  }
   async function fetchInbox(quiet) {
     if (!Sync || !Sync.enabled || !Sync.getUser()) return;
     try {
       const rows = await Sync.takeInbox();
       let n = 0;
-      for (const r of rows) if (r.parsed && queueSms(r.parsed, r.raw)) n++;
-      if (n) { save(); render(); if (!quiet) toast(n + ' new SMS to review'); }
+      for (const r of rows) if (r.parsed && autoAdd(r.parsed, r.raw)) n++;
+      if (n) { save(); render(); if (!quiet) toast(n + ' new from SMS added'); }
     } catch (e) { console.warn('inbox fetch failed', e); }
   }
   function setAccBal(acc, bal, date) {
@@ -116,11 +128,11 @@
         <select name="account" aria-label="Account">${accOpts(i.account)}</select>
         <select name="category" aria-label="Category">${catOpts(i.category, i.kind === 'income')}</select>
         <button>Confirm</button><button type="button" class="chip" data-act="smsSkip" data-id="${i.id}">Ignore</button>
-      </form>`).join('') || '<p class="muted" style="margin:0">Nothing waiting. Forwarded bank and Telebirr SMS show up here for you to confirm.</p>'}
+      </form>`).join('') || '<p class="muted" style="margin:0">Bank and Telebirr SMS are added automatically when you open LifeTrack. You can also paste one below.</p>'}
       <details style="margin-top:12px"><summary class="muted">Paste an SMS</summary>
         <form data-form="smsPaste" style="margin-top:8px">
           <textarea name="sms" rows="4" required placeholder="Paste a bank or Telebirr message here" style="width:100%;box-sizing:border-box"></textarea>
-          <button style="margin-top:8px">Add to review</button>
+          <button style="margin-top:8px">Add</button>
         </form></details>
     </section>`;
   }
@@ -944,8 +956,8 @@
       case 'smsPaste': {
         const p = LT() && LT().parse(d.sms, '');
         if (!p) return toast('Could not find an amount in that message');
-        if (!queueSms(p, d.sms)) return toast('That message is already added');
-        return commit('Added to review');
+        if (!autoAdd(p, d.sms)) return toast('That message is already added');
+        return commit('Added from SMS');
       }
       case 'smsOk': {
         const i = find(S.inbox, f.dataset.id); if (!i) return;

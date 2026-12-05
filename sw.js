@@ -1,5 +1,5 @@
 // Offline cache for LifeTrack. Bump VERSION after changing any file so phones get the update.
-const VERSION = 'lifetrack-v9';
+const VERSION = 'lifetrack-v10';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'config.js', 'sync.js', 'smsparse.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {
