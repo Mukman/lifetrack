@@ -2,6 +2,7 @@
    Data is cached in this browser (localStorage) and synced to the cloud when signed in (see sync.js). */
 (() => {
   'use strict';
+  const UI = window.LTUI, CH = window.LTCharts;
 
   const KEY = 'lifetrack.v1';
   const TZ = 'Africa/Addis_Ababa';
@@ -30,13 +31,13 @@
   const lset = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
   function save(fromRemote) {
     try { localStorage.setItem(KEY, JSON.stringify(S)); }
-    catch (e) { toast('Could not save. Storage may be full.'); }
+    catch (e) { toast('Could not save. Storage may be full.', 'error'); }
     if (!fromRemote) { lset(TS_KEY, new Date().toISOString()); scheduleSync(); }
   }
 
   // ---------- cloud sync ----------
   const Sync = window.LTSync;
-  let syncTimer, dirty = false, pushing = false;
+  let syncTimer, dirty = false, pushing = false, syncFailed = false, booting = !!(Sync && Sync.enabled);
   function isBlank() { return !S.recurring.length && !S.tasks.length && !S.habits.length && !S.tx.length && !S.goals.length && !(S.loans || []).length && !Object.keys(S.budgets).length; }
   function scheduleSync() {
     if (!Sync || !Sync.enabled || !Sync.getUser()) return;
@@ -45,9 +46,9 @@
   async function pushNow() {
     if (!Sync.getUser() || pushing) return;
     pushing = true;
-    try { const at = await Sync.push(S); lset(SYNC_KEY, at); dirty = false; }
-    catch (e) { console.warn('sync failed', e); clearTimeout(syncTimer); syncTimer = setTimeout(pushNow, 15000); }
-    pushing = false;
+    try { const at = await Sync.push(S); lset(SYNC_KEY, at); dirty = false; syncFailed = false; }
+    catch (e) { console.warn('sync failed', e); syncFailed = true; clearTimeout(syncTimer); syncTimer = setTimeout(pushNow, 15000); }
+    pushing = false; renderChrome();
   }
   function adopt(data) {
     S = Object.assign(blank(), data); S.settings = Object.assign(blank().settings, data.settings || {});
@@ -57,24 +58,25 @@
   async function reconcile(firstLogin) {
     if (!Sync || !Sync.getUser()) return;
     try {
-      const remote = await Sync.pull();
+      const remote = await Sync.pull(); syncFailed = false;
       const localTs = lget(TS_KEY) || '';
       const synced = lget(SYNC_KEY) || '';
       if (!remote) { await pushNow(); return; } // first time: uploads data already on this device (import)
       const remoteNewer = remote.updated_at > synced;
       const localChanged = localTs > synced;
       if (firstLogin && !isBlank() && !synced) {
-        const useCloud = confirm('This account already has saved data. OK = use the cloud data (replaces this device). Cancel = keep this device\'s data and overwrite the cloud.');
+        const useCloud = await UI.confirm({ title: 'This account already has data', message: 'Use the cloud data (replaces what is on this device), or keep this device\'s data and overwrite the cloud?', ok: 'Use cloud data', cancel: 'Keep this device' });
         if (useCloud) { adopt(remote.data); lset(SYNC_KEY, remote.updated_at); toast('Loaded your cloud data'); }
         else { lset(SYNC_KEY, ''); await pushNow(); toast('Uploaded this device\'s data'); }
         return;
       }
       if (remoteNewer && !localChanged) { adopt(remote.data); lset(SYNC_KEY, remote.updated_at); }
       else if (localChanged) await pushNow();
-    } catch (e) { console.warn('reconcile failed', e); }
+    } catch (e) { console.warn('reconcile failed', e); syncFailed = true; renderChrome(); }
   }
   async function resync() { if (dirty) await pushNow(); else await reconcile(false); return fetchInbox(); }
-  window.addEventListener('online', resync);
+  window.addEventListener('online', () => { renderChrome(); resync(); });
+  window.addEventListener('offline', renderChrome);
 
   // ---------- SMS inbox ----------
   const ACCOUNTS = { cash: 'Cash', cbe: 'CBE', hijra: 'Hijra Bank', telebirr: 'Telebirr', bank: 'Other bank' };
@@ -118,7 +120,7 @@
     const accOpts = sel => Object.entries(ACCOUNTS).map(([k, v]) => `<option value="${k}" ${k === sel ? 'selected' : ''}>${v}</option>`).join('');
     const catOpts = (sel, income) => (income ? INCOME_CATEGORIES : CATEGORIES).map(c => `<option ${c === sel ? 'selected' : ''}>${c}</option>`).join('');
     return `<section class="card"><h2>From SMS ${rows.length ? `<span class="muted">${rows.length} to review</span>` : ''}</h2>
-      ${rows.map(i => `<form class="row smsitem" data-form="smsOk" data-id="${i.id}" style="border-top:1px solid var(--line, #8883);padding-top:10px;margin-top:10px">
+      ${rows.map(i => `<form class="row smsitem" data-form="smsOk" data-id="${i.id}">
         <div class="grow"><strong class="${i.kind === 'income' ? 'pos' : i.kind === 'transfer' ? '' : 'neg'}">${i.kind === 'income' ? '+' : '−'}${money(i.amount)}</strong>
           <span class="muted"> · ${fmtDate(i.date)}${i.counterparty ? ' · ' + esc(i.counterparty) : ''}${i.fee ? ' · fee ' + money(i.fee) : ''}</span></div>
         <select name="kind" aria-label="What was this?" data-act="smsKind">
@@ -128,7 +130,7 @@
         <select name="account" aria-label="Account">${accOpts(i.account)}</select>
         <select name="category" aria-label="Category">${catOpts(i.category, i.kind === 'income')}</select>
         <button>Confirm</button><button type="button" class="chip" data-act="smsSkip" data-id="${i.id}">Reject</button>
-      </form>`).join('') || '<p class="muted" style="margin:0">Bank and Telebirr SMS are added automatically when you open LifeTrack. You can also paste one below.</p>'}
+      </form>`).join('') || '<p class="muted" style="margin:0">Nothing to review. Bank and Telebirr SMS are added automatically when you open LifeTrack, or paste one below.</p>'}
       <details style="margin-top:12px"><summary class="muted">Paste an SMS</summary>
         <form data-form="smsPaste" style="margin-top:8px">
           <textarea name="sms" rows="4" required placeholder="Paste a bank or Telebirr message here" style="width:100%;box-sizing:border-box"></textarea>
@@ -146,6 +148,7 @@
     if (!Sync || !Sync.enabled) return '';
     if (!Sync.getUser()) return `<section class="card"><h2>Auto-import SMS</h2><p class="muted" style="margin:0">Sign in first, then you can connect your bank and Telebirr messages.</p></section>`;
     const tok = smsToken;
+    if (smsToken === undefined) return `<section class="card"><h2>Auto-import SMS</h2>${smsErr ? `<p class="muted">Could not load your SMS settings. Check your connection, or that supabase/sms.sql has been run.</p><button type="button" data-act="smsRetry">Try again</button>` : UI.skeleton(3)}</section>`;
     return `<section class="card"><h2>Auto-import SMS</h2>
       <p class="muted" style="margin:0 0 10px">Forward your bank and Telebirr SMS to LifeTrack so you never type them. Android only. See SMS-SETUP.md for the 5-minute setup.</p>
       ${tok ? `<label class="muted">Web address</label><input readonly value="${esc(Sync.endpoint())}" onclick="this.select()">
@@ -153,38 +156,52 @@
         <div class="row" style="margin-top:10px"><button class="chip" data-act="smsCopy">Copy full link</button><button class="chip" data-act="smsNewToken">Make a new code</button></div>`
       : `<button data-act="smsNewToken">Create my secret code</button>`}</section>`;
   }
-  let smsToken = null;
-  async function loadToken() { try { smsToken = await Sync.getToken(); render(); } catch (e) { console.warn(e); } }
+  let smsToken, smsErr = false; // undefined = still loading, null = no code yet
+  async function loadToken() { smsErr = false; try { smsToken = await Sync.getToken(); } catch (e) { console.warn(e); smsErr = true; } if (tab === 'more') render(); }
 
   // ---------- login screen ----------
   function showGate() {
     const g = $('#gate'); g.hidden = false;
-    g.innerHTML = `<form class="card" id="gateForm">
-      <h2>Welcome to LifeTrack</h2>
-      <p class="muted" style="margin:0 0 10px">Sign in to keep your data safe and use it on all your devices.${isBlank() ? '' : ' Your existing data on this device will be uploaded to your account.'}</p>
-      <input name="email" type="email" autocomplete="email" placeholder="Email" required>
-      <input name="password" type="password" autocomplete="current-password" placeholder="Password (6+ characters)" minlength="6" required>
+    g.innerHTML = `<form class="card" id="gateForm" role="dialog" aria-modal="true" aria-labelledby="gateTitle" novalidate>
+      <div class="gate-brand"><img src="icons/icon-192.png" alt="" width="40" height="40"><span id="gateTitle">LifeTrack</span></div>
+      <p class="muted" style="margin:0">Sign in to keep your data safe and use it on all your devices.${isBlank() ? '' : ' Your existing data on this device will be uploaded to your account.'}</p>
+      ${UI.field('Email', '<input name="email" type="email" autocomplete="email" inputmode="email" required>')}
+      ${UI.field('Password', '<input name="password" type="password" autocomplete="current-password" minlength="6" required>', 'At least 6 characters')}
       <p id="gateMsg" class="muted" role="alert"></p>
-      <div class="row"><button data-g="in">Sign in</button><button type="button" class="chip" data-g="up">Create account</button></div>
-      <p class="muted" style="margin:10px 0 0"><a href="#" data-g="reset">Forgot password?</a> · <a href="#" data-g="skip">Use on this device only</a></p>
+      <div class="row"><button data-g="in" style="flex:1">Sign in</button><button type="button" class="chip" data-g="up">Create account</button></div>
+      <p class="muted" style="margin:0"><a href="#" data-g="reset">Forgot password?</a> · <a href="#" data-g="skip">Use on this device only</a></p>
     </form>`;
+    g.querySelector('input').focus();
   }
+  const authError = err => {
+    const m = String((err && err.message) || '');
+    if (/invalid login/i.test(m)) return 'Wrong email or password.';
+    if (/already registered/i.test(m)) return 'That email already has an account. Try signing in.';
+    if (/failed to fetch|network/i.test(m) || !navigator.onLine) return 'No connection. Check your internet and try again.';
+    return m || 'Something went wrong. Try again.';
+  };
   document.addEventListener('click', async e => {
     const b = e.target.closest('[data-g]'); if (!b) return;
     e.preventDefault();
     const f = $('#gateForm'), msg = $('#gateMsg'), email = f.elements.email.value.trim(), pw = f.elements.password.value;
+    const say = (t, bad) => { msg.textContent = t; msg.className = 'muted' + (bad ? ' err' : ''); };
+    const busy = on => f.querySelectorAll('button').forEach(x => { x.disabled = on; });
+    if (b.dataset.g === 'skip') { lset(SKIP_KEY, '1'); $('#gate').hidden = true; return; }
     try {
-      if (b.dataset.g === 'skip') { lset(SKIP_KEY, '1'); $('#gate').hidden = true; return; }
-      if (b.dataset.g === 'reset') { if (!email) { msg.textContent = 'Type your email first.'; return; } await Sync.resetPassword(email); msg.textContent = 'Password reset email sent.'; return; }
-      if (!f.reportValidity()) return;
-      msg.textContent = 'Please wait…';
+      if (b.dataset.g === 'reset') {
+        UI.clearError(f.elements.email);
+        if (!email) { UI.setError(f.elements.email, 'Type your email first'); f.elements.email.focus(); return; }
+        busy(true); await Sync.resetPassword(email); say('Password reset email sent. Check your inbox.'); return;
+      }
+      if (!UI.validate(f)) return;
+      busy(true); say('Please wait…');
       if (b.dataset.g === 'up') {
         const u = await Sync.signUp(email, pw);
-        if (!u) { msg.textContent = 'Check your email to confirm your account, then sign in.'; return; }
+        if (!u) { say('Check your email to confirm your account, then sign in.'); return; }
       } else await Sync.signIn(email, pw);
       $('#gate').hidden = true; localStorage.removeItem(SKIP_KEY);
-      await reconcile(true); render();
-    } catch (err) { msg.textContent = err.message || 'Something went wrong. Try again.'; }
+      await reconcile(true); render(); fetchInbox(); loadToken();
+    } catch (err) { say(authError(err), true); } finally { busy(false); }
   });
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
@@ -217,12 +234,14 @@
   const money = n => `${S.settings.currency} ${Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
 
   // ---------- helpers ----------
-  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const esc = UI.esc;
   const $ = sel => document.querySelector(sel);
-  let toastTimer;
-  function toast(msg) {
-    const t = $('#toast'); t.textContent = msg; t.classList.add('show');
-    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+  function toast(msg, kind, action) { UI.toast(msg, kind, action); }
+  // Run a destructive change, then offer Undo for a few seconds.
+  function withUndo(msg, change) {
+    const snap = JSON.stringify(S);
+    change(); save(); render();
+    toast(msg, '', { label: 'Undo', fn: () => { S = Object.assign(blank(), JSON.parse(snap)); S.settings = Object.assign(blank().settings, S.settings); applyTheme(); commit('Restored'); } });
   }
   function applyTheme() {
     const t = S.settings.theme;
@@ -231,11 +250,8 @@
     const btn = $('#themeBtn');
     if (btn) {
       const dark = isDark();
-      const svg = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
-      btn.innerHTML = dark
-        ? svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>')
-        : svg('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>');
-      btn.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
+      btn.innerHTML = UI.icon(dark ? 'sun' : 'moon', 22);
+      btn.title = btn.ariaLabel = dark ? 'Switch to light mode' : 'Switch to dark mode';
     }
   }
   function isDark() {
@@ -262,10 +278,10 @@
   }
 
   // ---------- money ----------
-  function monthTotals(ym) {
+  function monthTotals(ym, upToDay) {
     let inc = 0, exp = 0; const byCat = {};
     for (const t of S.tx) {
-      if (!t.date.startsWith(ym)) continue;
+      if (!t.date.startsWith(ym) || (upToDay && +t.date.slice(8, 10) > upToDay)) continue;
       if (t.transfer) continue; // moving money between your own accounts is not income or spending
       if (t.type === 'income') inc += t.amount;
       else { exp += t.amount; byCat[t.category] = (byCat[t.category] || 0) + t.amount; }
@@ -482,47 +498,41 @@
       <ul class="list" style="margin-top:8px">${list.map(a => `<li>
         <div class="grow"><div class="alarmtime ${a.on ? '' : 'off'}">${esc(fmtTime(a.time))}</div>
           <div class="muted">${esc(a.label || 'Alarm')} · ${alarmDaysText(a)}${linkText(a) ? ' · ' + esc(linkText(a)) : ''}${a.snoozedUntil && a.on ? ' · snoozed' : ''}</div></div>
-        <button class="chip ${a.on ? 'on' : ''}" data-act="alarmToggle" data-id="${a.id}" aria-pressed="${a.on}">${a.on ? 'On' : 'Off'}</button>
-        <button class="ghost" data-act="alarmIcs" data-id="${a.id}" aria-label="Add to calendar" title="Add to calendar">📅</button>
-        <button class="ghost" data-act="delAlarm" data-id="${a.id}" aria-label="Delete alarm">✕</button></li>`).join('') || '<li class="empty">No alarms yet.</li>'}</ul>
+        <button type="button" class="chip ${a.on ? 'on' : ''}" data-act="alarmToggle" data-id="${a.id}" aria-pressed="${a.on}" aria-label="Alarm ${esc(fmtTime(a.time))}">${a.on ? 'On' : 'Off'}</button>
+        <button type="button" class="ghost" data-act="alarmIcs" data-id="${a.id}" aria-label="Add alarm to calendar" title="Add to calendar">${I('calendar')}</button>
+        <button type="button" class="ghost del" data-act="delAlarm" data-id="${a.id}" aria-label="Delete alarm ${esc(fmtTime(a.time))}">${I('trash')}</button></li>`).join('') || UI.emptyState({ icon: 'bell', title: 'No alarms yet', text: 'Add a time above. Link it to a task or habit if you like.' })}</ul>
       <div class="row" style="margin-top:10px"><button class="chip" data-act="alarmTest">Test ring</button>
         ${perm === 'granted' ? '' : '<button class="chip" data-act="alarmPerm">Allow notifications</button>'}</div>
       <p class="muted" style="margin:10px 0 0">Honest note: alarms ring only while LifeTrack is open or running in the background (best on Android after "Install app"; on iPhone add it to the Home Screen). Keep the phone unlocked and not in battery saver, and tap anywhere once after opening so the sound is allowed. If the app is fully closed the phone cannot wake it, so tap 📅 to also add the alarm to your calendar, which does ring when closed.</p>
     </section>`;
   }
 
-  // ---------- charts (plain SVG) ----------
-  const PALETTE = ['#0d9488', '#6366f1', '#f59e0b', '#ec4899', '#3b82f6', '#84cc16', '#ef4444', '#8b5cf6', '#06b6d4', '#f97316', '#64748b'];
-  function donut(entries, total) {
-    const R = 52, C = 2 * Math.PI * R; let off = 0;
-    const arcs = entries.map(([c, v], i) => {
-      const len = v / total * C;
-      const el = `<circle cx="70" cy="70" r="${R}" fill="none" stroke="${PALETTE[i % PALETTE.length]}" stroke-width="22" stroke-dasharray="${len} ${C - len}" stroke-dashoffset="${-off}"><title>${esc(c)}: ${money(v)}</title></circle>`;
-      off += len; return el;
-    }).join('');
-    return `<svg viewBox="0 0 140 140" class="donut" role="img" aria-label="Spending by category"><g transform="rotate(-90 70 70)">${arcs}</g>
-      <text x="70" y="66" text-anchor="middle" class="dk">Spent</text><text x="70" y="84" text-anchor="middle" class="dv">${esc(money(total))}</text></svg>`;
-  }
-  function trendChart(ym) {
-    const months = Array.from({ length: 6 }, (_, i) => addMonths(ym, i - 5)).map(k => ({ k, ...monthTotals(k) }));
-    const max = Math.max(1, ...months.map(m => Math.max(m.inc, m.exp)));
-    const W = 320, H = 150, base = 120, bw = 16, step = W / 6;
-    const bars = months.map((m, i) => {
-      const x = i * step + step / 2, hi = m.inc / max * 100, he = m.exp / max * 100;
-      return `<rect x="${x - bw - 1}" y="${base - hi}" width="${bw}" height="${hi}" rx="3" fill="var(--good)" opacity=".85"><title>${fmtMonth(m.k)} income: ${money(m.inc)}</title></rect>
-        <rect x="${x + 1}" y="${base - he}" width="${bw}" height="${he}" rx="3" fill="var(--bad)" opacity=".85"><title>${fmtMonth(m.k)} spent: ${money(m.exp)}</title></rect>
-        <text x="${x}" y="${base + 16}" text-anchor="middle" class="ax">${fmtMonthShort(m.k)}</text>`;
-    }).join('');
-    return `<svg viewBox="0 0 ${W} ${H}" class="trend" role="img" aria-label="Income and spending, last 6 months"><line x1="0" x2="${W}" y1="${base}" y2="${base}" stroke="var(--line)"/>${bars}</svg>
-      <div class="legend"><span><i style="background:var(--good)"></i>Income</span><span><i style="background:var(--bad)"></i>Spent</span></div>`;
+  // ---------- chart data (drawing lives in charts.js) ----------
+  const trendMonths = ym => Array.from({ length: 6 }, (_, i) => addMonths(ym, i - 5)).map(k => ({ k, ...monthTotals(k) }));
+  const weekdayLetter = ymd => new Date(ymd + 'T12:00:00Z').toLocaleDateString(undefined, { timeZone: 'UTC', weekday: 'narrow' });
+  function spendByDay(n) {
+    const t = todayStr();
+    return Array.from({ length: n }, (_, i) => addDays(t, i - (n - 1))).map(d => ({
+      v: S.tx.filter(x => x.date === d && x.type !== 'income' && !x.transfer).reduce((a, x) => a + x.amount, 0),
+      label: weekdayLetter(d), title: fmtDate(d), today: d === t,
+    }));
   }
   function habitHeat(h) {
     const t = todayStr(); let n = 0;
     const cells = Array.from({ length: 30 }, (_, i) => addDays(t, i - 29)).map(d => { if (h.log[d]) n++; return `<span class="${h.log[d] ? 'on' : ''}" title="${d}"></span>`; }).join('');
     return { cells, n };
   }
+  // "+12%" style change chip. badWhenUp: spending going up is bad, income going up is good.
+  function deltaChip(cur, prev, badWhenUp) {
+    if (!prev) return '';
+    const pct = Math.round((cur - prev) / prev * 100);
+    if (!pct) return '<span class="delta flat">same</span>';
+    const bad = (pct > 0) === badWhenUp;
+    return `<span class="delta ${bad ? 'bad' : 'good'}"><span aria-hidden="true">${pct > 0 ? '▲' : '▼'}</span> ${Math.abs(pct)}%<span class="sr-only"> ${pct > 0 ? 'up' : 'down'}</span></span>`;
+  }
 
   // ---------- views ----------
+  const I = (n, s) => UI.icon(n, s);
   const priorityPill = p => p === 'high' ? '<span class="pill high">High</span>' : p === 'low' ? '<span class="pill">Low</span>' : '';
   function dueLabel(t) {
     if (!t.due) return '';
@@ -534,92 +544,122 @@
   }
   function taskItem(t, { showStar = true } = {}) {
     const inDay = t.myDay === todayStr();
+    const ttl = esc(t.title);
     return `<li class="${t.done ? 'done' : ''}">
-      <button class="check ${t.done ? 'on' : ''}" data-act="toggleTask" data-id="${t.id}" aria-label="${t.done ? 'Mark not done' : 'Mark done'}">✓</button>
-      <div class="grow"><div class="t">${esc(t.title)}</div>
-        <div class="row" style="gap:6px;margin-top:2px">${priorityPill(t.priority)}${dueLabel(t)}${t.repeat ? `<span class="pill">🔁 ${REPEAT_LABEL[t.repeat]}</span>` : ''}</div></div>
-      ${showStar ? `<button class="ghost" data-act="toggleMyDay" data-id="${t.id}" aria-label="${inDay ? 'Remove from My Day' : 'Add to My Day'}" title="${inDay ? 'Remove from My Day' : 'Add to My Day'}">${inDay ? '☀️' : '☼'}</button>` : ''}
-      <button class="ghost" data-act="delTask" data-id="${t.id}" aria-label="Delete task">✕</button>
+      <button type="button" class="check ${t.done ? 'on' : ''}" data-act="toggleTask" data-id="${t.id}" aria-pressed="${!!t.done}" aria-label="${ttl}: ${t.done ? 'mark not done' : 'mark done'}">${I('check', 16)}</button>
+      <div class="grow"><div class="t">${ttl}</div>
+        <div class="row" style="gap:6px;margin-top:2px">${priorityPill(t.priority)}${dueLabel(t)}${t.repeat ? `<span class="pill">${REPEAT_LABEL[t.repeat]}</span>` : ''}</div></div>
+      ${showStar ? `<button type="button" class="ghost ${inDay ? 'on' : ''}" data-act="toggleMyDay" data-id="${t.id}" aria-pressed="${inDay}" aria-label="My Day: ${ttl}" title="${inDay ? 'Remove from My Day' : 'Add to My Day'}">${I('sun')}</button>` : ''}
+      <button type="button" class="ghost del" data-act="delTask" data-id="${t.id}" aria-label="Delete task: ${ttl}">${I('trash')}</button>
     </li>`;
   }
   const prioRank = { high: 0, normal: 1, low: 2 };
   const sortTasks = (a, b) => (prioRank[a.priority] - prioRank[b.priority]) || ((a.due || '9999') < (b.due || '9999') ? -1 : 1);
+  const gotoBtn = (tabName, label) => `<button type="button" data-act="goto" data-tab="${tabName}">${esc(label)}</button>`;
 
   function viewToday() {
     const today = todayStr();
     const plan = S.tasks.filter(t => t.myDay === today || (t.due && t.due <= today && !t.done) || (t.due === today))
       .sort((a, b) => (a.done - b.done) || sortTasks(a, b));
     const doneCount = plan.filter(t => t.done).length;
-    const ym = today.slice(0, 7);
-    const m = monthTotals(ym);
+    const ym = today.slice(0, 7), prevYm = addMonths(ym, -1), dayN = +today.slice(8), dim = daysIn(+ym.slice(0, 4), +ym.slice(5, 7));
+    const m = monthTotals(ym), pm = monthTotals(prevYm, dayN);
+    const budget = S.budgets[ym] || 0, pace = dayN ? m.exp / dayN * dim : 0;
     const habitsDone = S.habits.filter(h => h.log[today]).length;
     const total = plan.length + S.habits.length, finished = doneCount + habitsDone;
     const pct = total ? Math.round(finished / total * 100) : 0;
     const C = 2 * Math.PI * 36;
     const msg = !total ? 'Plan your day below' : pct === 100 ? 'All done. Great day!' : `${total - finished} thing${total - finished === 1 ? '' : 's'} left today`;
+
+    const overdue = S.tasks.filter(t => !t.done && t.due && t.due < today).length;
+    const toReview = S.inbox.length + S.tx.filter(t => t.pending).length;
+    const loanLate = (S.loans || []).filter(l => !l.settled && loanLeft(l) > 0 && l.due && l.due < today).length;
+    const attn = [
+      overdue && ['tasks', `${overdue} overdue task${overdue === 1 ? '' : 's'}`],
+      toReview && ['money', `${toReview} SMS transaction${toReview === 1 ? '' : 's'} to review`],
+      loanLate && ['money', `${loanLate} loan${loanLate === 1 ? '' : 's'} past due`],
+      budget && m.exp > budget && ['money', `Over budget by ${money(m.exp - budget)}`],
+    ].filter(Boolean);
+    const week = spendByDay(7), weekTotal = week.reduce((a, d) => a + d.v, 0);
+
     return `
-      <section class="card hero">
-        <div class="ring"><svg width="84" height="84" viewBox="0 0 84 84"><circle class="trk" cx="42" cy="42" r="36" fill="none" stroke-width="8"/><circle class="prg" cx="42" cy="42" r="36" fill="none" stroke-width="8" stroke-linecap="round" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - pct / 100)}"/></svg><b>${pct}%</b></div>
+      <section class="card hero wide" aria-label="Today's progress">
+        <div class="ring" role="img" aria-label="${pct} percent done"><svg width="84" height="84" viewBox="0 0 84 84" aria-hidden="true"><circle class="trk" cx="42" cy="42" r="36" fill="none" stroke-width="8"/><circle class="prg" cx="42" cy="42" r="36" fill="none" stroke-width="8" stroke-linecap="round" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - pct / 100)}"/></svg><b aria-hidden="true">${pct}%</b></div>
         <div><div class="big">${msg}</div><div class="sub">${doneCount}/${plan.length} tasks · ${habitsDone}/${S.habits.length} habits</div></div>
       </section>
+      <div class="kpis wide" role="group" aria-label="${fmtMonth(ym)} summary">
+        <div class="kpi"><div class="k">Spent this month</div><div class="v">${money(m.exp)}</div><div class="d">${deltaChip(m.exp, pm.exp, true)}${pm.exp ? ' vs same day last month' : 'No spending last month'}</div></div>
+        <div class="kpi"><div class="k">Income</div><div class="v pos">${money(m.inc)}</div><div class="d">${deltaChip(m.inc, pm.inc, false)}${pm.inc ? ' vs same day last month' : ''}</div></div>
+        <div class="kpi"><div class="k">Balance</div><div class="v ${m.bal < 0 ? 'neg' : ''}">${money(m.bal)}</div><div class="d">Income minus spending</div></div>
+        <div class="kpi"><div class="k">${budget ? 'Budget left' : 'Budget'}</div><div class="v ${budget && budget - m.exp < 0 ? 'neg' : ''}">${budget ? money(budget - m.exp) : 'Not set'}</div>
+          <div class="d">${budget ? `On pace for ${money(pace)}` : '<button type="button" class="link" data-act="goto" data-tab="money">Set a monthly budget</button>'}</div></div>
+      </div>
+      ${attn.length ? `<section class="card"><h2>Needs attention</h2><div class="attn">${attn.map(([tb, txt]) =>
+        `<button type="button" data-act="goto" data-tab="${tb}">${I('alert', 18)}<span>${esc(txt)}</span><span class="chev">${I('chevR', 18)}</span></button>`).join('')}</div></section>` : ''}
       <section class="card">
-        <h2>My Day</h2>
-        <form class="row" data-form="addMyDay">
+        <h2>My Day <span class="muted">${plan.length ? `${doneCount}/${plan.length} done` : ''}</span></h2>
+        <form class="row" data-form="addMyDay" aria-label="Add to My Day">
           <input name="title" placeholder="Add something to do today" autocomplete="off" required maxlength="200">
-          <button>Add</button>
+          <button>${I('plus', 18)}Add</button>
         </form>
-        <ul class="list" style="margin-top:10px">${plan.map(t => taskItem(t)).join('') || '<li class="empty">Nothing planned yet. Add a task above, or tap ☼ on a task in Tasks.</li>'}</ul>
+        <ul class="list" style="margin-top:12px">${plan.map(t => taskItem(t)).join('') ||
+          UI.emptyState({ icon: 'sun', title: 'Nothing planned yet', text: 'Add a task above, or tap the sun on a task in Tasks to plan it for today.' })}</ul>
       </section>
       <section class="card">
         <h2>Habits <span class="muted">${S.habits.length ? `${habitsDone}/${S.habits.length} today` : ''}</span></h2>
-        <ul class="list">${S.habits.map(habitItem).join('') || '<li class="empty">No habits yet. Add one in Habits.</li>'}</ul>
+        <ul class="list">${S.habits.map(habitItem).join('') ||
+          UI.emptyState({ icon: 'habits', title: 'No habits yet', text: 'Small daily habits build streaks.', action: gotoBtn('habits', 'Add a habit') })}</ul>
       </section>
       <section class="card">
-        <h2>${fmtMonth(ym)}</h2>
-        <div class="stats">
-          <div class="stat"><div class="k">Income</div><div class="v pos">${money(m.inc)}</div></div>
-          <div class="stat"><div class="k">Spent</div><div class="v neg">${money(m.exp)}</div></div>
-          <div class="stat"><div class="k">Balance</div><div class="v ${m.bal < 0 ? 'neg' : ''}">${money(m.bal)}</div></div>
-        </div>
-        ${S.budgets[ym] ? `<div style="margin-top:12px">${budgetBar(m.exp, S.budgets[ym])}</div>` : ''}
+        <h2>Spending, last 7 days <span class="muted">${weekTotal ? money(weekTotal) : ''}</span></h2>
+        ${weekTotal ? CH.days(week, money) : `<ul class="list">${UI.emptyState({ icon: 'chart', title: 'No spending this week', text: 'Expenses you add or import from SMS show up here.', action: gotoBtn('money', 'Add an expense') })}</ul>`}
+      </section>
+      <section class="card">
+        <h2>${fmtMonth(ym)} budget</h2>
+        ${budget ? budgetBar(m.exp, budget) + `<p class="muted" style="margin:10px 0 0">Day ${dayN} of ${dim}. At this pace you will spend ${money(pace)}${pace > budget ? ', which is over budget.' : '.'}</p>`
+          : `<p class="muted" style="margin:0 0 10px">Set a monthly limit to see how you are pacing.</p>${gotoBtn('money', 'Set budget')}`}
       </section>`;
   }
 
   function viewTasks() {
+    const today = todayStr();
     const open = S.tasks.filter(t => !t.done).sort(sortTasks);
     const done = S.tasks.filter(t => t.done).sort((a, b) => (b.doneAt || 0) - (a.doneAt || 0));
+    const groups = [
+      ['Overdue', t => t.due && t.due < today], ['Today', t => t.due === today || t.myDay === today],
+      ['Upcoming', t => t.due && t.due > today], ['No date', () => true],
+    ];
+    const buckets = groups.map(() => []);
+    for (const t of open) buckets[groups.findIndex(g => g[1](t))].push(t);
     return `
-      <details class="card add">
-        <summary>+ New task</summary>
-        <form class="row" data-form="addTask">
-          <input name="title" placeholder="What needs doing?" autocomplete="off" required maxlength="200" style="flex-basis:100%">
-          <input name="due" type="date" aria-label="Due date">
-          <select name="priority" aria-label="Priority">
-            <option value="normal">Normal</option><option value="high">High</option><option value="low">Low</option>
-          </select>
-          <select name="repeat" aria-label="Repeat">
-            <option value="">Does not repeat</option><option value="daily">Repeat daily</option><option value="weekly">Repeat weekly</option><option value="monthly">Repeat monthly</option>
-          </select>
-          <button>Add task</button>
+      <details class="card add wide">
+        <summary>New task</summary>
+        <form class="row" data-form="addTask" aria-label="New task">
+          ${UI.field('Task', '<input name="title" placeholder="What needs doing?" autocomplete="off" required maxlength="200">', '', 'full')}
+          ${UI.field('Due date', '<input name="due" type="date">')}
+          ${UI.field('Priority', '<select name="priority"><option value="normal">Normal</option><option value="high">High</option><option value="low">Low</option></select>')}
+          ${UI.field('Repeat', '<select name="repeat"><option value="">Does not repeat</option><option value="daily">Every day</option><option value="weekly">Every week</option><option value="monthly">Every month</option></select>')}
+          <button style="flex-basis:100%">Add task</button>
         </form>
       </details>
-      <section class="card">
-        <h2>To do <span class="muted">${open.length}</span></h2>
-        <ul class="list">${open.map(t => taskItem(t)).join('') || '<li class="empty">All clear 🎉</li>'}</ul>
+      <section class="card wide">
+        <h2>To do <span class="muted">${open.length} open</span></h2>
+        ${open.length ? groups.map((g, i) => buckets[i].length ? `<h3>${g[0]} <span class="muted">${buckets[i].length}</span></h3><ul class="list">${buckets[i].map(t => taskItem(t)).join('')}</ul>` : '').join('')
+          : `<ul class="list">${UI.emptyState({ icon: 'tasks', title: 'All clear', text: 'No open tasks. Add one above when something comes up.' })}</ul>`}
         ${done.length ? `<details><summary>Completed (${done.length})</summary>
           <ul class="list">${done.slice(0, 50).map(t => taskItem(t, { showStar: false })).join('')}</ul>
-          <button class="ghost small" data-act="clearDone">Clear completed</button></details>` : ''}
+          <button type="button" class="chip" data-act="clearDone" style="margin-top:12px">Clear completed</button></details>` : ''}
       </section>`;
   }
 
   function habitItem(h) {
     const on = !!h.log[todayStr()];
-    const s = streak(h);
+    const s = streak(h), nm = esc(h.name);
     return `<li>
-      <button class="check ${on ? 'on' : ''}" data-act="toggleHabit" data-id="${h.id}" aria-label="${on ? 'Undo today' : 'Done today'}">✓</button>
-      <div class="grow"><div>${esc(h.name)}</div><div class="week">${last7(h)}</div></div>
-      <span class="pill" title="Current streak">🔥 ${s} day${s === 1 ? '' : 's'}</span>
-      ${tab === 'habits' ? `<button class="ghost" data-act="delHabit" data-id="${h.id}" aria-label="Delete habit">✕</button>` : ''}
+      <button type="button" class="check ${on ? 'on' : ''}" data-act="toggleHabit" data-id="${h.id}" aria-pressed="${on}" aria-label="${nm}: ${on ? 'undo today' : 'done today'}">${I('check', 16)}</button>
+      <div class="grow"><div class="t">${nm}</div><div class="week" role="img" aria-label="Last 7 days">${last7(h)}</div></div>
+      <span class="pill ${s >= 3 ? 'good' : ''}" title="Current streak">${s} day${s === 1 ? '' : 's'}</span>
+      ${tab === 'habits' ? `<button type="button" class="ghost del" data-act="delHabit" data-id="${h.id}" aria-label="Delete habit: ${nm}">${I('trash')}</button>` : ''}
     </li>`;
   }
   function viewHabits() {
@@ -630,27 +670,27 @@
       return b;
     };
     return `
-      <details class="card add">
-        <summary>+ New habit</summary>
-        <form class="row" data-form="addHabit">
-          <input name="name" placeholder="e.g. Read 20 minutes, Pray, Walk" autocomplete="off" required maxlength="80">
-          <button>Add</button>
+      <details class="card add wide">
+        <summary>New habit</summary>
+        <form class="row" data-form="addHabit" aria-label="New habit">
+          ${UI.field('Habit', '<input name="name" placeholder="e.g. Read 20 minutes, Pray, Walk" autocomplete="off" required maxlength="80">', '', 'full')}
+          <button style="flex-basis:100%">Add habit</button>
         </form>
       </details>
       <section class="card">
         <h2>Daily habits</h2>
-        <p class="muted" style="margin:0 0 6px">Tap the circle when you've done it today. Squares show the last 7 days.</p>
-        <ul class="list">${S.habits.map(habitItem).join('') || '<li class="empty">No habits yet.</li>'}</ul>
+        <p class="muted" style="margin:0 0 12px">Tap the circle when you have done it today. Squares show the last 7 days.</p>
+        <ul class="list">${S.habits.map(habitItem).join('') || UI.emptyState({ icon: 'habits', title: 'No habits yet', text: 'Add one above. Even a 2-minute habit counts.' })}</ul>
       </section>
       ${S.habits.length ? (() => {
         const rows = S.habits.map(h => ({ h, cur: streak(h), best: best(h) }));
         const mx = Math.max(1, ...rows.map(r => Math.max(r.cur, r.best)));
-        return `<section class="card"><h2>Streaks <span class="muted">current vs best</span></h2><ul class="list">
+        return `<section class="card"><h2>Streaks <span class="muted">current / best</span></h2><ul class="list">
         ${rows.map(r => `<li><div class="grow"><div class="row"><span>${esc(r.h.name)}</span><span class="right muted">${r.cur} / ${r.best} days</span></div>
-          <div class="bar" style="margin-top:6px;position:relative"><i style="width:${r.best / mx * 100}%;background:var(--accent-soft)"></i><i style="width:${r.cur / mx * 100}%;position:absolute;inset:0 auto 0 0"></i></div></div></li>`).join('')}
+          <div class="bar" style="margin-top:6px;position:relative" role="img" aria-label="${esc(r.h.name)}: current ${r.cur} days, best ${r.best} days"><i style="width:${r.best / mx * 100}%;background:var(--accent-soft)"></i><i style="width:${r.cur / mx * 100}%;position:absolute;inset:0 auto 0 0"></i></div></div></li>`).join('')}
         </ul></section>
-        <section class="card"><h2>Last 30 days</h2><ul class="list">
-        ${S.habits.map(h => { const x = habitHeat(h); return `<li><div class="grow"><div class="row"><span>${esc(h.name)}</span><span class="right muted">${x.n}/30 · ${Math.round(x.n / 30 * 100)}%</span></div><div class="heat">${x.cells}</div></div></li>`; }).join('')}
+        <section class="card wide"><h2>Last 30 days</h2><ul class="list">
+        ${S.habits.map(h => { const x = habitHeat(h); return `<li><div class="grow"><div class="row"><span>${esc(h.name)}</span><span class="right muted">${x.n}/30 · ${Math.round(x.n / 30 * 100)}%</span></div><div class="heat" role="img" aria-label="${esc(h.name)}: done ${x.n} of the last 30 days">${x.cells}</div></div></li>`; }).join('')}
         </ul></section>`; })() : ''}`;
   }
 
@@ -678,7 +718,7 @@
           <input name="amount" type="number" inputmode="decimal" min="0.01" step="any" max="${left}" placeholder="${l.dir === 'lent' ? 'Received back' : 'Paid back'} (${esc(S.settings.currency)})" required>
           <button class="small">Add</button>
           <button type="button" class="chip" data-act="loanSettle" data-id="${l.id}">Settle all</button></form>`}
-        </div><button class="ghost" data-act="delLoan" data-id="${l.id}" aria-label="Delete entry">✕</button></li>`;
+        </div><button type="button" class="ghost del" data-act="delLoan" data-id="${l.id}" aria-label="Delete entry: ${esc(l.person)}">${I('trash')}</button></li>`;
     };
     const active = L.filter(l => !(l.settled || loanLeft(l) <= 0)).sort((a, b) => (a.due || '9999').localeCompare(b.due || '9999'));
     const hist = L.filter(l => l.settled || loanLeft(l) <= 0).sort((a, b) => b.date.localeCompare(a.date));
@@ -689,18 +729,18 @@
           <div class="stat"><div class="k">I owe</div><div class="v neg">${money(iOwe)}</div></div>
           <div class="stat"><div class="k">Net</div><div class="v ${owedToMe - iOwe < 0 ? 'neg' : ''}">${money(owedToMe - iOwe)}</div></div>
         </div>
-        <form class="row" data-form="addLoan" style="margin-top:12px">
-          <select name="dir" aria-label="Direction"><option value="lent">I lent (gave)</option><option value="borrowed">I borrowed (took)</option></select>
-          <input name="person" placeholder="Person's name" required maxlength="60" autocomplete="off">
-          <input name="amount" type="number" inputmode="decimal" min="0.01" step="any" placeholder="Amount (${esc(S.settings.currency)})" required>
-          <input name="date" type="date" value="${today}" required aria-label="Date">
-          <input name="due" type="date" aria-label="Due date (optional)" title="Due date (optional)">
-          <input name="note" placeholder="Note (optional)" maxlength="120" style="flex-basis:100%">
+        <form class="row" data-form="addLoan" style="margin-top:12px" aria-label="New lending or borrowing entry">
+          ${UI.field('Type', '<select name="dir"><option value="lent">I lent (gave)</option><option value="borrowed">I borrowed (took)</option></select>')}
+          ${UI.field('Person', '<input name="person" placeholder="Name" required maxlength="60" autocomplete="off">')}
+          ${UI.field('Amount (' + S.settings.currency + ')', '<input name="amount" type="number" inputmode="decimal" min="0.01" step="any" placeholder="0.00" required>')}
+          ${UI.field('Date', `<input name="date" type="date" value="${today}" required>`)}
+          ${UI.field('Due date (optional)', '<input name="due" type="date">')}
+          ${UI.field('Note (optional)', '<input name="note" placeholder="What was it for?" maxlength="120">', '', 'full')}
           <button style="flex-basis:100%">Save entry</button>
         </form>
         ${ppl.length ? `<h2 style="margin-top:14px">By person</h2><ul class="list">${ppl.map(p => `<li><span class="grow">${esc(p.name)}</span>
           <span class="muted">${p.net > 0 ? 'owes me' : p.net < 0 ? 'I owe' : 'even'}</span><strong class="${p.net > 0 ? 'pos' : p.net < 0 ? 'neg' : ''}">${money(Math.abs(p.net))}</strong></li>`).join('')}</ul>` : ''}
-        <ul class="list" style="margin-top:8px">${active.map(item).join('') || '<li class="empty">No open entries. Add one above.</li>'}</ul>
+        <ul class="list" style="margin-top:8px">${active.map(item).join('') || UI.emptyState({ icon: 'people', title: 'No open entries', text: 'Track money you lent or borrowed. Add one above.' })}</ul>
         ${hist.length ? `<details><summary>Settled (${hist.length})</summary><ul class="list">${hist.slice(0, 50).map(item).join('')}</ul></details>` : ''}
       </section>`;
   }
@@ -711,13 +751,16 @@
     const budget = S.budgets[ym] || 0;
     const list = S.tx.filter(t => t.date.startsWith(ym)).sort((a, b) => b.date.localeCompare(a.date) || b.created - a.created);
     const cats = Object.entries(m.byCat).sort((a, b) => b[1] - a[1]);
+    const slices = cats.length ? CH.fold(cats) : [];
+    const isNow = ym === todayStr().slice(0, 7);
+    const catSel = (income) => (income ? INCOME_CATEGORIES : CATEGORIES).map(c => `<option>${c}</option>`).join('');
     return `
       <div class="monthnav">
-        <button class="chip" data-act="month" data-n="-1" aria-label="Previous month">‹</button>
-        <strong>${fmtMonth(ym)}</strong>
-        <button class="chip" data-act="month" data-n="1" aria-label="Next month">›</button>
+        <button type="button" class="chip" data-act="month" data-n="-1" aria-label="Previous month">${I('chevL')}</button>
+        <strong aria-live="polite">${fmtMonth(ym)}</strong>
+        <button type="button" class="chip" data-act="month" data-n="1" aria-label="Next month">${I('chevR')}</button>
       </div>
-      <section class="card">
+      <section class="card wide" aria-label="Month summary">
         <div class="muted">Balance</div>
         <div class="balance ${m.bal < 0 ? 'neg' : ''}">${money(m.bal)}</div>
         <div class="stats" style="grid-template-columns:1fr 1fr">
@@ -725,54 +768,54 @@
           <div class="stat"><div class="k">Spent</div><div class="v neg">${money(m.exp)}</div></div>
         </div>
       </section>
-      ${inboxCard()}
-      ${accountsCard()}
-      ${loansCard()}
-      <section class="card">
-        <h2>Monthly budget</h2>
-        ${budget ? budgetBar(m.exp, budget) : '<p class="muted" style="margin:0 0 8px">Set a spending limit for this month.</p>'}
-        <form class="row" data-form="setBudget" style="margin-top:10px">
-          <input name="amount" type="number" inputmode="decimal" min="0" step="any" placeholder="Budget for ${fmtMonth(ym)}" value="${budget || ''}">
-          <button>${budget ? 'Update' : 'Set'}</button>
-        </form>
-      </section>
-      <details class="card add">
-        <summary>+ Add income or expense</summary>
-        <form class="row" data-form="addTx">
-          <select name="type" aria-label="Type" data-act="txType">
-            <option value="expense">Expense</option><option value="income">Income</option>
-          </select>
-          <input name="amount" type="number" inputmode="decimal" min="0.01" step="any" placeholder="Amount (${esc(S.settings.currency)})" required>
-          <select name="category" aria-label="Category">${CATEGORIES.map(c => `<option>${c}</option>`).join('')}</select>
-          <select name="account" aria-label="Account">${Object.entries(ACCOUNTS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select>
-          <input name="date" type="date" value="${ym === todayStr().slice(0, 7) ? todayStr() : ym + '-01'}" required aria-label="Date">
-          <select name="repeat" aria-label="Repeat" style="flex-basis:100%">
-            <option value="">Happens once</option><option value="monthly">Repeats every month (rent, salary, bills)</option><option value="weekly">Repeats every week</option>
-          </select>
-          <input name="note" placeholder="Note (optional)" maxlength="120" style="flex-basis:100%">
+      <details class="card add wide">
+        <summary>Add income or expense</summary>
+        <form class="row" data-form="addTx" aria-label="Add income or expense">
+          ${UI.field('Type', '<select name="type" data-act="txType"><option value="expense">Expense</option><option value="income">Income</option></select>')}
+          ${UI.field('Amount (' + S.settings.currency + ')', '<input name="amount" type="number" inputmode="decimal" min="0.01" step="any" placeholder="0.00" required>')}
+          ${UI.field('Category', `<select name="category">${catSel(false)}</select>`)}
+          ${UI.field('Account', `<select name="account">${Object.entries(ACCOUNTS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select>`)}
+          ${UI.field('Date', `<input name="date" type="date" value="${isNow ? todayStr() : ym + '-01'}" required>`)}
+          ${UI.field('Repeat', '<select name="repeat"><option value="">Happens once</option><option value="monthly">Every month (rent, salary, bills)</option><option value="weekly">Every week</option></select>')}
+          ${UI.field('Note (optional)', '<input name="note" placeholder="e.g. Lunch with Sara" maxlength="120">', '', 'full')}
           <button style="flex-basis:100%">Save</button>
         </form>
       </details>
-      ${cats.length ? `<section class="card"><h2>Spending by category</h2>
-        <div class="donutwrap">${donut(cats, m.exp)}<ul class="legendlist">
-        ${cats.map(([c, v], i) => `<li><i style="background:${PALETTE[i % PALETTE.length]}"></i><span class="grow">${esc(c)}</span><span class="muted">${Math.round(v / m.exp * 100)}%</span><strong>${money(v)}</strong></li>`).join('')}
-        </ul></div></section>` : ''}
-      <section class="card"><h2>Last 6 months</h2>${trendChart(ym)}</section>
-      ${S.recurring.length ? `<section class="card"><h2>Repeating</h2><ul class="list">
+      <section class="card">
+        <h2>Monthly budget</h2>
+        ${budget ? budgetBar(m.exp, budget) : '<p class="muted" style="margin:0 0 8px">Set a spending limit for this month to track your pace.</p>'}
+        <form class="row" data-form="setBudget" style="margin-top:12px" aria-label="Monthly budget">
+          ${UI.field('Budget for ' + fmtMonth(ym), `<input name="amount" type="number" inputmode="decimal" min="0" step="any" placeholder="0.00" value="${budget || ''}">`, budget ? 'Clear the box and save to remove it.' : '')}
+          <button style="align-self:flex-end">${budget ? 'Update' : 'Set budget'}</button>
+        </form>
+      </section>
+      ${inboxCard()}
+      ${accountsCard()}
+      <div class="wide">${loansCard()}</div>
+      <section class="card">
+        <h2>Spending by category</h2>
+        ${slices.length ? `<div class="donutwrap">${CH.donut(slices, m.exp, money)}<ul class="legendlist">
+        ${slices.map(s => `<li><i style="background:${s.color}"></i><span class="grow">${esc(s.name)}</span><span class="muted">${Math.round(s.value / m.exp * 100)}%</span><strong>${money(s.value)}</strong></li>`).join('')}
+        </ul></div>` : `<ul class="list">${UI.emptyState({ icon: 'chart', title: 'No spending this month', text: 'Add an expense to see where your money goes.' })}</ul>`}
+      </section>
+      <section class="card"><h2>Last 6 months</h2>${CH.trend(trendMonths(ym), money, fmtMonth, fmtMonthShort)}</section>
+      ${S.recurring.length ? `<section class="card wide"><h2>Repeating</h2><ul class="list">
         ${S.recurring.map(r => `<li><div class="grow"><div>${esc(r.category)}${r.note ? ` <span class="muted">· ${esc(r.note)}</span>` : ''}</div>
           <div class="muted">${REPEAT_LABEL[r.freq]} · next ${fmtDate(r.next)}</div></div>
           <strong class="${r.type === 'income' ? 'pos' : 'neg'}">${r.type === 'income' ? '+' : '−'}${money(r.amount)}</strong>
-          <button class="ghost" data-act="delRec" data-id="${r.id}" aria-label="Stop repeating">✕</button></li>`).join('')}
+          <button type="button" class="ghost del" data-act="delRec" data-id="${r.id}" aria-label="Stop repeating ${esc(r.category)}">${I('x')}</button></li>`).join('')}
       </ul></section>` : ''}
-      <section class="card">
+      <section class="card wide">
         <h2>Transactions <span class="muted">${list.length}</span></h2>
-        <ul class="list">${list.map(t => `<li>
-          <div class="grow"><div>${t.pending ? (t.transfer ? '⇄ Transfer' : t.type === 'income' ? 'Income' : 'Expense') : t.transfer ? '⇄ Transfer' : esc(t.category)}${t.note && !t.pending ? ` <span class="muted">· ${esc(t.note)}</span>` : ''}</div>
-          <div class="muted">${t.pending ? '<b>From SMS</b> · ' : ''}${fmtDate(t.date)}${t.account ? ' · ' + esc(ACCOUNTS[t.account] || t.account) : ''}</div></div>
+        <ul class="list">${list.map(t => {
+          const label = t.transfer ? 'Transfer' : t.pending ? (t.type === 'income' ? 'Income' : 'Expense') : esc(t.category);
+          return `<li>
+          <div class="grow"><div class="t">${t.transfer ? I('swap', 16) + ' ' : ''}${label}${t.note && !t.pending ? ` <span class="muted">· ${esc(t.note)}</span>` : ''}</div>
+          <div class="muted">${t.pending ? '<span class="pill warn">From SMS</span> ' : ''}${fmtDate(t.date)}${t.account ? ' · ' + esc(ACCOUNTS[t.account] || t.account) : ''}</div></div>
           <strong class="${t.transfer ? '' : t.type === 'income' ? 'pos' : 'neg'}">${t.type === 'income' ? '+' : '−'}${money(t.amount)}</strong>
-          ${t.pending ? `<button class="chip" data-act="txOk" data-id="${t.id}">Confirm</button><button class="chip" data-act="txReject" data-id="${t.id}">Reject</button>`
-            : `<button class="ghost" data-act="delTx" data-id="${t.id}" aria-label="Delete transaction">✕</button>`}
-        </li>`).join('') || '<li class="empty">No transactions this month.</li>'}</ul>
+          ${t.pending ? `<button type="button" class="chip" data-act="txOk" data-id="${t.id}">Confirm</button><button type="button" class="chip" data-act="txReject" data-id="${t.id}">Reject</button>`
+            : `<button type="button" class="ghost del" data-act="delTx" data-id="${t.id}" aria-label="Delete ${label} ${money(t.amount)}">${I('trash')}</button>`}
+        </li>`; }).join('') || UI.emptyState({ icon: 'money', title: 'No transactions this month', text: 'Add one above, or forward bank SMS in More.' })}</ul>
       </section>`;
   }
 
@@ -795,8 +838,8 @@
               <input name="amount" type="number" inputmode="decimal" step="any" placeholder="Add amount (use − to withdraw)" required>
               <button class="small">Add</button>
             </form></div>
-            <button class="ghost" data-act="delGoal" data-id="${g.id}" aria-label="Delete goal">✕</button></li>`;
-        }).join('') || '<li class="empty">No savings goals yet.</li>'}</ul>
+            <button type="button" class="ghost del" data-act="delGoal" data-id="${g.id}" aria-label="Delete goal: ${esc(g.name)}">${I('trash')}</button></li>`;
+        }).join('') || UI.emptyState({ icon: 'target', title: 'No savings goals yet', text: 'Name something you are saving for and track your progress.' })}</ul>
       </section>
       ${smsSetupCard()}
       ${alarmCard()}
@@ -817,13 +860,13 @@
         <div class="row">
           <button data-act="export">Download backup</button>
           <button class="chip" data-act="import">Restore from file</button>
-          <input type="file" id="importFile" accept="application/json,.json" hidden>
+          <input type="file" id="importFile" aria-label="Backup file" accept="application/json,.json" hidden>
         </div>
       </section>
       <section class="card">
         <h2>Settings</h2>
         <div class="row" style="margin-bottom:10px"><span class="grow">Theme</span>
-          ${['auto', 'light', 'dark'].map(t => `<button class="chip ${S.settings.theme === t ? 'on' : ''}" data-act="theme" data-v="${t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}
+          ${['auto', 'light', 'dark'].map(t => `<button type="button" class="chip ${S.settings.theme === t ? 'on' : ''}" data-act="theme" data-v="${t}" aria-pressed="${S.settings.theme === t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}
         </div>
         <form class="row" data-form="currency"><span class="grow">Currency</span>
           <input name="cur" value="${esc(S.settings.currency)}" maxlength="5" style="flex:0 0 90px">
@@ -843,13 +886,43 @@
     more: ['More', () => 'Savings, backup, settings', viewMore],
   };
 
+  // Header sync chip, offline/error banner and tab badges. Cheap to call often.
+  function renderChrome() {
+    const synced = Sync && Sync.enabled && Sync.getUser();
+    const st = booting ? ['syncing', 'Connecting…'] : !synced ? ['', 'On this device'] : !navigator.onLine ? ['offline', 'Offline'] : syncFailed ? ['offline', 'Sync paused'] :
+      ({ synced: ['synced', 'Synced'], syncing: ['syncing', 'Syncing…'], offline: ['offline', 'Offline'] }[Sync.status] || ['synced', 'Synced']);
+    ['#syncChip', '#syncChipSide'].forEach(id => { const el = $(id); if (!el) return; el.className = 'syncchip ' + st[0]; el.lastElementChild.textContent = st[1]; });
+    const b = $('#banner'), want = !navigator.onLine ? 'offline' : (synced && syncFailed) ? 'failed' : '';
+    if (b.dataset.k !== want) {
+      b.dataset.k = want;
+      b.innerHTML = want === 'offline' ? `<div class="banner">${I('cloudOff', 20)}<span>You are offline. Changes are saved on this device and will sync when you are back online.</span></div>`
+        : want === 'failed' ? `<div class="banner error">${I('alert', 20)}<span>Could not sync with your account. Your changes are safe on this device.</span><button type="button" data-act="retrySync">Retry</button></div>` : '';
+    }
+    const overdue = S.tasks.filter(t => !t.done && t.due && t.due < todayStr()).length;
+    const review = S.inbox.length + S.tx.filter(t => t.pending).length;
+    document.querySelectorAll('.tabbar button').forEach(btn => {
+      const n = btn.dataset.tab === 'tasks' ? overdue : btn.dataset.tab === 'money' ? review : 0;
+      let bd = btn.querySelector('.badge');
+      if (!n) { if (bd) bd.remove(); return; }
+      if (!bd) { bd = document.createElement('span'); bd.className = 'badge'; btn.appendChild(bd); }
+      bd.textContent = n > 99 ? '99+' : n; bd.setAttribute('aria-label', n + (btn.dataset.tab === 'tasks' ? ' overdue' : ' to review'));
+    });
+  }
+
   function render() {
     if (!VIEWS[tab]) tab = 'today';
     const [title, sub, fn] = VIEWS[tab];
-    $('#title').textContent = typeof title === 'function' ? title() : title;
-    $('#subtitle').textContent = sub();
-    $('#view').innerHTML = fn();
-    document.querySelectorAll('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+    const t = typeof title === 'function' ? title() : title;
+    $('#title').textContent = t; $('#subtitle').textContent = sub();
+    document.title = tab === 'today' ? 'LifeTrack' : `${t} · LifeTrack`;
+    // keep keyboard focus on the same control after a re-render
+    const a = document.activeElement, v = $('#view');
+    const keep = a && v.contains(a) && a.dataset && a.dataset.act && a.dataset.id ? `[data-act="${a.dataset.act}"][data-id="${a.dataset.id}"]` : null;
+    v.innerHTML = fn();
+    UI.a11yPass(v);
+    if (keep) { const el = v.querySelector(keep); if (el) el.focus({ preventScroll: true }); }
+    document.querySelectorAll('.tabbar button').forEach(b => { const on = b.dataset.tab === tab; b.classList.toggle('active', on); if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
+    renderChrome();
   }
   function reminderCard() {
     const r = S.settings.reminder || { on: false, time: '08:00' };
@@ -880,10 +953,16 @@
   function commit(msg) { save(); render(); if (msg) toast(msg); }
 
   // ---------- events ----------
+  function gotoTab(name) {
+    tab = name; history.replaceState(null, '', '#' + tab);
+    render(); window.scrollTo(0, 0); $('#title').focus({ preventScroll: true });
+  }
   document.querySelector('.tabbar').addEventListener('click', e => {
-    const b = e.target.closest('button[data-tab]'); if (!b) return;
-    tab = b.dataset.tab; history.replaceState(null, '', '#' + tab);
-    render(); window.scrollTo(0, 0);
+    const b = e.target.closest('button[data-tab]'); if (b) gotoTab(b.dataset.tab);
+  });
+  $('#banner').addEventListener('click', e => {
+    if (!e.target.closest('[data-act="retrySync"]')) return;
+    syncFailed = false; renderChrome(); resync().then(() => toast(syncFailed ? 'Still cannot sync' : 'Synced', syncFailed ? 'error' : ''));
   });
 
   const find = (arr, id) => arr.find(x => x.id === id);
@@ -891,7 +970,9 @@
 
   $('#view').addEventListener('submit', e => {
     e.preventDefault();
-    const f = e.target, d = Object.fromEntries(new FormData(f));
+    const f = e.target;
+    if (!UI.validate(f)) return;
+    const d = Object.fromEntries(new FormData(f));
     switch (f.dataset.form) {
       case 'addMyDay':
         S.tasks.push({ id: uid(), title: d.title.trim(), priority: 'normal', due: '', myDay: todayStr(), done: false, created: Date.now() });
@@ -908,7 +989,7 @@
         return commit('Budget saved');
       }
       case 'addTx': {
-        const n = num(d.amount); if (!(n > 0)) return toast('Enter an amount above 0');
+        const n = num(d.amount); if (!(n > 0)) return UI.setError(f.elements.amount, 'Enter an amount above 0');
         if (d.repeat) {
           const r = { id: uid(), type: d.type, amount: n, category: d.category, note: d.note.trim(), freq: d.repeat, anchor: +d.date.slice(8), next: d.date };
           S.recurring.push(r); processRecurring(true);
@@ -920,7 +1001,8 @@
         return commit(d.type === 'income' ? 'Income saved' : 'Expense saved');
       }
       case 'addLoan': {
-        const n = num(d.amount); if (!(n > 0)) return toast('Enter an amount above 0');
+        const n = num(d.amount); if (!(n > 0)) return UI.setError(f.elements.amount, 'Enter an amount above 0');
+        if (d.due && d.due < d.date) return UI.setError(f.elements.due, 'Due date is before the loan date');
         if (!S.loans) S.loans = [];
         S.loans.push({ id: uid(), dir: d.dir === 'borrowed' ? 'borrowed' : 'lent', person: d.person.trim(), amount: n, date: d.date, due: d.due || '', note: (d.note || '').trim(), payments: [], settled: false, created: Date.now() });
         return commit(d.dir === 'borrowed' ? 'Borrowed entry saved' : 'Lent entry saved');
@@ -934,7 +1016,7 @@
         return commit(l.settled ? 'Fully settled 🎉' : 'Repayment recorded');
       }
       case 'addGoal': {
-        const n = num(d.target); if (!(n > 0)) return toast('Enter a target above 0');
+        const n = num(d.target); if (!(n > 0)) return UI.setError(f.elements.target, 'Enter a target above 0');
         S.goals.push({ id: uid(), name: d.name.trim(), target: n, saved: 0, created: Date.now() });
         return commit('Goal added');
       }
@@ -956,8 +1038,8 @@
       }
       case 'smsPaste': {
         const p = LT() && LT().parse(d.sms, '');
-        if (!p) return toast('Could not find an amount in that message');
-        if (!autoAdd(p, d.sms)) return toast('That message is already added');
+        if (!p) return UI.setError(f.elements.sms, 'Could not find an amount in that message');
+        if (!autoAdd(p, d.sms)) return UI.setError(f.elements.sms, 'That message is already added');
         monthView = (p.date || todayStr()).slice(0, 7);
         return commit('Added from SMS');
       }
@@ -992,7 +1074,7 @@
     if (e.target.id === 'importFile' && e.target.files[0]) importFile(e.target.files[0]);
   });
 
-  $('#view').addEventListener('click', e => {
+  $('#view').addEventListener('click', async e => {
     const b = e.target.closest('[data-act]'); if (!b || b.tagName === 'SELECT') return;
     const id = b.dataset.id;
     switch (b.dataset.act) {
@@ -1009,28 +1091,30 @@
         return commit(t.done ? (t.repeat ? 'Done. Next one is scheduled' : 'Nice, done!') : '');
       }
       case 'toggleMyDay': { const t = find(S.tasks, id); const on = t.myDay === todayStr(); t.myDay = on ? '' : todayStr(); return commit(on ? 'Removed from My Day' : 'Added to My Day'); }
-      case 'delTask': S.tasks = S.tasks.filter(t => t.id !== id); return commit('Task deleted');
-      case 'clearDone': S.tasks = S.tasks.filter(t => !t.done); return commit('Cleared');
+      case 'delTask': return withUndo('Task deleted', () => { S.tasks = S.tasks.filter(t => t.id !== id); });
+      case 'clearDone': return withUndo('Completed tasks cleared', () => { S.tasks = S.tasks.filter(t => !t.done); });
+      case 'goto': return gotoTab(b.dataset.tab);
+      case 'smsRetry': smsToken = undefined; smsErr = false; render(); return loadToken();
       case 'toggleHabit': { const h = find(S.habits, id), d = todayStr(); if (h.log[d]) delete h.log[d]; else h.log[d] = true; return commit(h.log[d] ? `🔥 ${streak(h)} day streak` : ''); }
-      case 'delHabit': if (confirm('Delete this habit and its history?')) { S.habits = S.habits.filter(h => h.id !== id); commit('Habit deleted'); } return;
+      case 'delHabit': if (await UI.confirm({ title: 'Delete this habit?', message: 'Its streak and history will be removed too.', ok: 'Delete', danger: true })) { S.habits = S.habits.filter(h => h.id !== id); commit('Habit deleted'); } return;
       case 'month': monthView = addMonths(monthView, +b.dataset.n); return render();
-      case 'delRec': if (confirm('Stop this repeating item? Past entries stay.')) { S.recurring = S.recurring.filter(r => r.id !== id); commit('Stopped repeating'); } return;
+      case 'delRec': if (await UI.confirm({ title: 'Stop repeating?', message: 'Past entries stay. No new ones will be added.', ok: 'Stop repeating' })) { S.recurring = S.recurring.filter(r => r.id !== id); commit('Stopped repeating'); } return;
       case 'smsSkip': { const i = find(S.inbox, id); if (i) { S.dismissed.push(i.key); S.dismissed = S.dismissed.slice(-500); } S.inbox = S.inbox.filter(x => x.id !== id); return commit('Rejected'); }
       case 'smsCopy': { const url = Sync.endpoint() + '?token=' + smsToken; return (navigator.clipboard ? navigator.clipboard.writeText(url) : Promise.reject()).then(() => toast('Copied'), () => toast('Select the text and copy it by hand')); }
-      case 'smsNewToken': if (smsToken && !confirm('Make a new secret code? Your phone forwarder must be updated with it.')) return;
-        return Sync.makeToken().then(t => { smsToken = t; render(); toast('New code ready'); }).catch(() => toast('Could not create the code. Did you run supabase/sms.sql?'));
+      case 'smsNewToken': if (smsToken && !(await UI.confirm({ title: 'Make a new secret code?', message: 'The old code stops working. Your phone forwarder must be updated with the new one.', ok: 'Make new code' }))) return;
+        return Sync.makeToken().then(t => { smsToken = t; render(); toast('New code ready'); }).catch(() => toast('Could not create the code. Did you run supabase/sms.sql?', 'error'));
       case 'txOk': { const t = find(S.tx, id); if (t) { delete t.pending; S.tx.filter(x => x.feeOf && x.feeOf === t.key).forEach(x => delete x.pending); } return commit('Confirmed'); }
       case 'txReject': { const t = find(S.tx, id); if (t) { if (t.key) { S.dismissed.push(t.key); S.dismissed = S.dismissed.slice(-500); } S.tx = S.tx.filter(x => x.id !== t.id && !(t.key && x.feeOf === t.key)); } return commit('Rejected'); }
-      case 'delTx': S.tx = S.tx.filter(t => t.id !== id); return commit('Deleted');
+      case 'delTx': return withUndo('Transaction deleted', () => { S.tx = S.tx.filter(t => t.id !== id); });
       case 'loanSettle': { const l = find(S.loans || [], id); if (!l) return; const left = loanLeft(l); if (left > 0) { l.payments = l.payments || []; l.payments.push({ id: uid(), amount: left, date: todayStr() }); } l.settled = true; return commit('Settled'); }
-      case 'delLoan': if (confirm('Delete this entry and its repayments?')) { S.loans = (S.loans || []).filter(l => l.id !== id); commit('Entry deleted'); } return;
-      case 'delGoal': if (confirm('Delete this goal?')) { S.goals = S.goals.filter(g => g.id !== id); commit('Goal deleted'); } return;
+      case 'delLoan': if (await UI.confirm({ title: 'Delete this entry?', message: 'Its repayments will be removed too.', ok: 'Delete', danger: true })) { S.loans = (S.loans || []).filter(l => l.id !== id); commit('Entry deleted'); } return;
+      case 'delGoal': if (await UI.confirm({ title: 'Delete this goal?', ok: 'Delete', danger: true })) { S.goals = S.goals.filter(g => g.id !== id); commit('Goal deleted'); } return;
       case 'theme': S.settings.theme = b.dataset.v; applyTheme(); return commit();
       case 'showLogin': return showGate();
-      case 'syncNow': return resync().then(() => { render(); toast('Synced'); });
-      case 'signOut': if (confirm('Sign out? Data on this device stays here.')) { Sync.signOut().then(() => { localStorage.removeItem(SYNC_KEY); render(); }); } return;
+      case 'syncNow': return resync().then(() => { render(); toast(syncFailed ? 'Could not sync' : 'Synced', syncFailed ? 'error' : ''); });
+      case 'signOut': if (await UI.confirm({ title: 'Sign out?', message: 'Data on this device stays here.', ok: 'Sign out' })) { Sync.signOut().then(() => { localStorage.removeItem(SYNC_KEY); render(); }); } return;
       case 'alarmToggle': { const a = find(S.alarms, id); a.on = !a.on; a.snoozedUntil = 0; if (a.on && (!a.days || !a.days.length) && a.lastFired === todayStr() + ' ' + a.time) a.lastFired = ''; return commit(a.on ? 'Alarm on' : 'Alarm off'); }
-      case 'delAlarm': S.alarms = S.alarms.filter(a => a.id !== id); return commit('Alarm deleted');
+      case 'delAlarm': return withUndo('Alarm deleted', () => { S.alarms = S.alarms.filter(a => a.id !== id); });
       case 'alarmIcs': return alarmIcs(find(S.alarms, id));
       case 'alarmTest': unlockAudio(); return startRing({ id: 'test', time: nowHM(), label: 'Test alarm', days: [1], snooze: 5, on: true });
       case 'alarmPerm': return Notification.requestPermission().then(() => render());
@@ -1041,7 +1125,7 @@
       case 'export': return exportData();
       case 'import': return $('#importFile').click();
       case 'reset':
-        if (confirm('Erase ALL LifeTrack data on this device? Download a backup first if you might need it.')) { S = blank(); applyTheme(); commit('All data erased'); }
+        if (await UI.confirm({ title: 'Erase all data?', message: 'Everything on this device will be deleted. Download a backup first if you might need it.', ok: 'Erase everything', danger: true })) { S = blank(); applyTheme(); commit('All data erased'); }
         return;
     }
   });
@@ -1075,15 +1159,15 @@
   }
   function importFile(file) {
     const r = new FileReader();
-    r.onload = () => {
+    r.onload = async () => {
       try {
         const data = JSON.parse(r.result);
         if (!data || !Array.isArray(data.tasks) || !Array.isArray(data.habits) || !Array.isArray(data.tx)) throw new Error('bad');
-        if (!confirm('Replace the data on this device with this backup?')) return;
+        if (!(await UI.confirm({ title: 'Restore this backup?', message: 'It replaces the data on this device.', ok: 'Restore', danger: true }))) return;
         S = Object.assign(blank(), data);
         S.settings = Object.assign(blank().settings, data.settings);
         applyTheme(); commit('Backup restored');
-      } catch { toast('That file is not a LifeTrack backup'); }
+      } catch { toast('That file is not a LifeTrack backup', 'error'); }
     };
     r.readAsText(file);
   }
@@ -1095,16 +1179,19 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { tick(); resync(); } });
   window.addEventListener('storage', e => { if (e.key === KEY) { S = load(); render(); } });
 
+  document.querySelectorAll('.tabbar button[data-ico]').forEach(b => b.insertAdjacentHTML('afterbegin', UI.icon(b.dataset.ico, 24)));
   applyTheme();
   processRecurring();
   render();
   checkReminder(); checkAlarms();
   if (Sync && Sync.enabled) {
-    Sync.onStatus = () => { if (tab === 'more') render(); };
+    Sync.onStatus = () => { renderChrome(); if (tab === 'more') render(); };
+    renderChrome();
     Sync.init().then(async u => {
+      booting = false;
       if (u) { await reconcile(false); processRecurring(); render(); fetchInbox(); loadToken(); }
-      else if (!lget(SKIP_KEY)) showGate();
-    }).catch(e => console.warn('auth init failed', e));
+      else { renderChrome(); if (!lget(SKIP_KEY)) showGate(); }
+    }).catch(e => { booting = false; syncFailed = true; renderChrome(); console.warn('auth init failed', e); });
   }
 
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {

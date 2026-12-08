@@ -41,3 +41,10 @@ Open a terminal in this folder and run `python3 -m http.server 8000`, then visit
 
 ## SMS auto-import
 See `SMS-SETUP.md`. Needs the Supabase tables in `supabase/sms.sql` and the `sms-ingest` function in `supabase/functions/sms-ingest/` (deploy with JWT verification off).
+
+## Design system and code layout (v11)
+- `styles.css`: design tokens (type scale, 4px spacing, radii, light/dark colors, chart palette), then layout (bottom tab bar on phones, sidebar and two-column dashboard from 900px), components, and accessibility rules (focus rings, reduced motion, forced colors).
+- `ui.js`: icons, toast with Undo, confirm dialog, inline form validation, empty/loading helpers.
+- `charts.js`: SVG charts (category donut, 6-month income vs spending, 7-day spending). Colors come from CSS variables so dark mode just works.
+- `app.js`: data, sync, SMS, alarms and the screens. `sync.js`, `smsparse.js` and the `supabase/` folder are unchanged.
+- Bump `VERSION` in `sw.js` after any change so installed phones update.
